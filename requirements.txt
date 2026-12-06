@@ -1,0 +1,11 @@
+openai>=1.0
+fastapi
+uvicorn[standard]
+httpx
+python-dotenv
+langfuse==2.60.10
+pydantic>=2.0
+qdrant-client
+neo4j
+dashscope
+pytest

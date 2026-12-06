@@ -1,0 +1,59 @@
+# 本地自建服务编排
+#
+# 1. Langfuse（可观测性）：web 3000 + postgres 5434 + redis 6380
+#    端口全部错开，避免和本机/第一个项目的 5432、6379 冲突
+#
+# 2. Neo4j（图数据库）：建议单独手动起，避免端口冲突
+#    docker run -d --name my-neo4j \
+#      -p 7474:7474 -p 7687:7687 \
+#      -e NEO4J_AUTH=neo4j/neo4j neo4j:5
+#
+# Qdrant 使用云端实例（见 .env 的 QDRANT_URL），不在本 compose 里。
+services:
+  langfuse-server:
+    image: langfuse/langfuse:2.50.0
+    depends_on:
+      langfuse-db:
+        condition: service_healthy
+      langfuse-redis:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      - DATABASE_URL=postgresql://postgres:postgres@langfuse-db:5432/postgres
+      - NEXTAUTH_URL=http://localhost:3000
+      - NEXTAUTH_SECRET=local-demo-secret-please-change-00000000
+      - SALT=local-demo-salt-please-change-00000000
+      - REDIS_HOST=langfuse-redis
+      - REDIS_PORT=6379
+      - TELEMETRY_ENABLED=false
+
+  langfuse-db:
+    image: postgres:16-alpine
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=postgres
+    ports:
+      - "6432:5432"   # 宿主机 6432，避开 Hyper-V 保留端口范围 5358-5457
+    volumes:
+      - langfuse_db_data:/var/lib/postgresql/data
+
+  langfuse-redis:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"   # 宿主机 6380，避开 6379 冲突
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  langfuse_db_data:
