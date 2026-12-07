@@ -12,7 +12,7 @@
 这是 Text-to-SQL 最核心的「生成 → 审查 → 执行 → 反思」闭环。
 """
 import config
-from agent.agents import generate_sql, plan_agent, review_agent, interpret_agent, summarize_agent
+from agent.agents import generate_sql, plan_agent, review_agent, interpret_agent, summarize_agent, hyde_agent, route_agent
 from schema_linking import linker, few_shot
 from schema_linking.schema import parse_schema
 from tools.execute_sql import execute_sql
@@ -46,12 +46,12 @@ def _format_history(history: list, max_turns: int = MAX_HISTORY) -> str:
     return "\n".join(lines)
 
 
-def _solve_sub_question(question: str, schema_prompt: str, db_path: str) -> dict:
+def _solve_sub_question(question: str, schema_prompt: str, db_path: str, complexity: str = "complex") -> dict:
     """解决一个子问题：生成 → 审查 → 执行 → 反思。"""
     feedback = ""
     for _ in range(MAX_REFLECT + 1):
         prompt = schema_prompt + (f"\n\n反馈：{feedback}" if feedback else "")
-        gen = generate_sql(question, prompt)
+        gen = generate_sql(question, prompt, complexity=complexity)
         sql = gen.get("sql", "").strip()
 
         if not sql:
@@ -87,7 +87,13 @@ def run_agent(question: str, db_path: str | None = None, history: list | None = 
     db_path = db_path or config.DB_PATH
     schema = parse_schema(db_path, sample_values=True)
 
-    linked = linker.link_schema(question, schema)
+    # 查询路由：判断简单/复杂，简单问题省去 plan 拆解
+    complexity = route_agent(question)
+
+    # HyDE：生成假设的 schema 描述，弥合「口语问题」和「字段名」的语义鸿沟
+    hyde_desc = hyde_agent(question)
+
+    linked = linker.link_schema(hyde_desc, schema)
     schema_prompt = linker.format_schema_prompt(
         schema, linked["tables"], linked["join_paths"]
     )
@@ -102,8 +108,9 @@ def run_agent(question: str, db_path: str | None = None, history: list | None = 
     if few_shot_prompt:
         schema_prompt += "\n\n" + few_shot_prompt
 
-    sub_questions = plan_agent(question, schema_prompt)
-    solutions = [_solve_sub_question(sq, schema_prompt, db_path) for sq in sub_questions]
+    # 按复杂度分发：简单直接生成，复杂走 plan 拆解
+    sub_questions = [question] if complexity == "simple" else plan_agent(question, schema_prompt)
+    solutions = [_solve_sub_question(sq, schema_prompt, db_path, complexity) for sq in sub_questions]
 
     if solutions and all("error" in s for s in solutions):
         return {"error": "；".join(s["error"] for s in solutions)}
@@ -153,7 +160,9 @@ def run_agent_stream(question: str, db_path: str | None = None, history: list | 
     db_path = db_path or config.DB_PATH
     schema = parse_schema(db_path, sample_values=True)
 
-    linked = linker.link_schema(question, schema)
+    complexity = route_agent(question)
+    hyde_desc = hyde_agent(question)
+    linked = linker.link_schema(hyde_desc, schema)
     schema_prompt = linker.format_schema_prompt(
         schema, linked["tables"], linked["join_paths"]
     )
@@ -165,7 +174,7 @@ def run_agent_stream(question: str, db_path: str | None = None, history: list | 
         schema_prompt += "\n\n" + few_shot_prompt
     yield {"type": "schema", "tables": linked["tables"], "degraded": linked["degraded"]}
 
-    sub_questions = plan_agent(question, schema_prompt)
+    sub_questions = [question] if complexity == "simple" else plan_agent(question, schema_prompt)
     yield {"type": "plan", "sub_questions": sub_questions}
 
     primary = None
@@ -174,7 +183,7 @@ def run_agent_stream(question: str, db_path: str | None = None, history: list | 
         feedback = ""
         for attempt in range(MAX_REFLECT + 1):
             prompt = schema_prompt + (f"\n\n反馈：{feedback}" if feedback else "")
-            gen = generate_sql(sq, prompt)
+            gen = generate_sql(sq, prompt, complexity=complexity)
             sql = gen.get("sql", "").strip()
 
             if not sql:

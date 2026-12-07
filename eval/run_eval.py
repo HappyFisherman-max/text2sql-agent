@@ -18,9 +18,9 @@ from eval import spider  # noqa: E402
 from eval.execution_accuracy import execution_accuracy, _run_sql  # noqa: E402
 from eval.exact_match import exact_match  # noqa: E402
 
-SPIDER_DIR = Path(__file__).resolve().parent.parent / "data" / "spider"
-DEV_PATH = SPIDER_DIR / "evaluation_examples" / "examples" / "dev.json"
-TABLES_PATH = SPIDER_DIR / "evaluation_examples" / "examples" / "tables.json"
+SPIDER_DIR = Path(__file__).resolve().parent.parent / "data" / "spider_data"
+DEV_PATH = SPIDER_DIR / "dev.json"
+TABLES_PATH = SPIDER_DIR / "tables.json"
 
 MAX_REFLECT = 3
 

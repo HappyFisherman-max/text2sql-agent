@@ -5,8 +5,9 @@ __pycache__/
 .venv/
 venv/
 
-# 数据集与数据库文件（用脚本重建，不入库）
+# 数据集与数据库文件（不入库，需自行下载/重建）
 data/spider/
+data/spider_data/
 *.db
 *.sqlite
 

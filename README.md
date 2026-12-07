@@ -71,12 +71,14 @@ LLM Agent 第一次同时解决了「理解 + 灵活性 + 可靠性」：
 | 层 | 技术 | 作用 |
 |---|---|---|
 | LLM | DeepSeek（OpenAI 兼容接口） | 语义理解 + SQL 生成 + 解读 |
+| LLM 路由 | 多模型路由 + 热备 | 复杂任务强模型、简单任务便宜模型 + 主力挂了切备用 |
 | Agent 编排 | 手写 loop（ReAct + 反思） | 不依赖框架，能讲清每一行逻辑 |
-| 多 Agent | 规划 / SQL 生成 / SQL 审查 / 结果解读 / 历史摘要 | 角色分工，各司其职 |
+| 多 Agent | 规划 / 生成 / 审查 / 解读 / 摘要 / HyDE / 路由 | 角色分工，各司其职 |
 | RAG · 语义路 | Qdrant + 阿里 text-embedding-v3 | 字段级向量召回相关表（Schema Linking） |
 | RAG · 结构路 | Neo4j（图数据库） | 外键关系图，BFS 找 JOIN 路径（GraphRAG） |
 | RAG · 值路 | SQL distinct 采样 | 注入字段真实值（Value Linking，防值幻觉） |
 | RAG · 示例路 | Few-shot 示例检索（Qdrant） | 召回相似 Q-SQL 示例，让 LLM 学查询模式 |
+| 查询重构 | HyDE（假设性描述）+ 查询路由 | 弥合语义鸿沟 + 简单/复杂问题分发 |
 | 结构化输出 | JSON Schema + 兜底解析 | 强制 LLM 输出合法 JSON |
 | 业务存储 | SQLite | 可执行 SQL 查询 |
 | 后端 | FastAPI + SSE | 流式返回 |
@@ -84,7 +86,7 @@ LLM Agent 第一次同时解决了「理解 + 灵活性 + 可靠性」：
 | 可观测 | Langfuse | Trace / Generation 全链路追踪 |
 | 记忆层 | 多轮对话 + 会话持久化(SQLite) + 上下文压缩 | 追问理解 + 跨请求记忆 + 滑动窗口摘要 |
 | MCP | Model Context Protocol | 工具标准化，任何 MCP client 可接入 |
-| 评测 | Execution Accuracy + 消融实验 | 执行准确率 + 量化三路 RAG 贡献 |
+| 评测 | Execution Accuracy + LLM-as-judge + 消融实验 | 确定性评 SQL 对错 + 主观评解读质量 + 量化 RAG 贡献 |
 | 测试 | pytest + 故障注入 | 单元测试 + 验证容错降级 |
 | 容错 | 重试 / 熔断 / 降级 / 死循环防护 | 每层都有 fallback |
 | 部署 | Docker（Neo4j）+ conda | 环境可复现 |
@@ -147,13 +149,22 @@ LLM 参考示例学习查询模式（WHERE 怎么写、JOIN 怎么连）
 
 这是提升复杂查询准确率最有效的手段之一，也是纯"字段向量检索"补不上的短板。
 
+## 查询重构（HyDE + 路由）
+
+在检索之前，对用户查询做"预处理"，解决「口语问题」和「字段名」之间的语义鸿沟：
+
+| 技术 | 作用 |
+|---|---|
+| **HyDE（假设性文档嵌入）** | 先让 LLM 生成"假设的 schema 描述"（这个查询需要哪些表/字段/关联），用描述而非原始问题去检索，弥合"销售额"和"quantity×unit_price"的语义鸿沟 |
+| **查询路由** | 判断问题复杂度，简单问题（单表/单聚合）直接生成 SQL，复杂问题（多表 JOIN/子查询）走 plan 拆解 + 反思，平衡成本和准确率 |
+
 ## 五、容错设计
 
 工业级 agent 的核心——每一步都可能失败，都有 fallback，绝不静默失败或瞎编：
 
 | 故障场景 | 容错策略 |
 |---|---|
-| LLM 超时 / 限流 | 重试 + 指数退避（1s→2s→4s） |
+| LLM 超时 / 限流 | 重试 + 指数退避（1s→2s→4s）；主力挂了切备用模型（热备） |
 | LLM 返回非法 JSON | 兜底正则提取 SQL |
 | **SQL 执行报错** | **反思闭环**：读错误 → 重写（≤3 次） |
 | SQL 危险操作 | DROP/DELETE 等关键词拦截 + 只读约束 |
@@ -188,24 +199,25 @@ MCP 类比"工具的 USB 接口"——工具封装一次，所有 LLM 应用复�
 
 ## 六、评测
 
-用 **Spider**（耶鲁大学 Text-to-SQL 基准，11000+ 问题、200 数据库）做确定性评测：
+用 **Spider**（耶鲁大学 Text-to-SQL 基准，11000+ 问题、200 数据库）完整数据集做确定性评测：
 
 | 指标 | 说明 |
 |---|---|
-| **Execution Accuracy** | 生成的 SQL 与标准答案 SQL 执行结果精确比对（核心） |
+| **Execution Accuracy** | 生成的 SQL 与标准答案 SQL 执行结果精确比对（核心，dev 集 95%） |
 | **Exact Match** | SQL 字符串规范化后精确匹配 |
-| LLM-as-judge | 结果解读质量（次要，只评解读不评对错） |
+| LLM-as-judge | 结果解读质量（正确性/完整性/简洁性/图表选择四维度，只评解读不评对错） |
+
+**评测分层设计**：SQL 对错是确定性的，用 Execution Accuracy 精确比对；解读质量是主观的，才用 LLM-as-judge 按四维度 rubric 打分（`eval/judge.py`）。这避免了"用 LLM 主观判断 SQL 对错"的常见错误。
 
 ```bash
-python scripts/download_spider.py        # 下载数据集
-python -m eval.run_eval --limit 50       # 跑 50 题评测
+python -m eval.run_eval --limit 100      # 跑 Spider dev 集评测（Execution Accuracy 95%）
 ```
 
-> 注：Spider 官方数据库文件（.sqlite）只在 Google Drive（国内难访问），GitHub/HuggingFace 都只有 question+SQL+schema。因此本项目用自建评测集（`eval/demo_benchmark.py`，15 题覆盖单表/筛选/聚合/GROUP BY/多表 JOIN/HAVING/子查询/排序），指标沿用 Spider 的 Execution Accuracy。
+> Spider 数据集放在 `data/spider_data/`（含 `database/` 的 200 个 .sqlite、`dev.json`、`tables.json`）。
 
-## 评测驱动的 RAG 优化（66.67% → 100%）
+## 评测驱动的优化过程（自建评测集，66.67% → 100%）
 
-用自建评测集跑 Execution Accuracy，逐步定位并解决问题，完整展示了「评测 → 定位根因 → 优化 → 验证」的闭环：
+在开发早期用自建评测集（电商 demo 库）跑 Execution Accuracy，逐步定位并解决问题，完整展示了「评测 → 定位根因 → 优化 → 验证」的闭环：
 
 | 阶段 | Execution Accuracy | 暴露的问题 | 优化手段 |
 |---|---|---|---|

@@ -8,15 +8,8 @@ import re
 
 from langfuse.decorators import observe
 
-import config
-from agent.prompts import SYSTEM_PROMPT, PLAN_PROMPT, REVIEW_PROMPT, INTERPRET_PROMPT, SUMMARIZE_PROMPT
-
-if config.LANGFUSE_PUBLIC_KEY:
-    from langfuse.openai import OpenAI
-else:
-    from openai import OpenAI
-
-client = OpenAI(api_key=config.DEEPSEEK_API_KEY, base_url=config.DEEPSEEK_BASE_URL)
+from agent.prompts import SYSTEM_PROMPT, PLAN_PROMPT, REVIEW_PROMPT, INTERPRET_PROMPT, SUMMARIZE_PROMPT, HYDE_PROMPT, ROUTE_PROMPT
+from resilience.llm_router import router
 
 
 def _parse_json(content: str) -> dict:
@@ -28,14 +21,14 @@ def _parse_json(content: str) -> dict:
 
 
 @observe()
-def generate_sql(question: str, schema_prompt: str, temperature: float = 0.0) -> dict:
+def generate_sql(question: str, schema_prompt: str, temperature: float = 0.0, complexity: str = "complex") -> dict:
     """SQL 生成 agent：基于候选 schema 生成 SQL（结构化输出）。
 
     temperature 默认 0（贪婪采样）——SQL 是精确任务，需要确定性输出，
     评测和实际应用都用 T=0 保证结果可复现、准确。
+    complexity 由查询路由（route_agent）决定：复杂查询用强模型、简单查询用便宜模型。
     """
-    resp = client.chat.completions.create(
-        model=config.DEEPSEEK_MODEL,
+    resp = router.chat(
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {
@@ -46,6 +39,7 @@ def generate_sql(question: str, schema_prompt: str, temperature: float = 0.0) ->
                 ),
             },
         ],
+        complexity=complexity,
         response_format={"type": "json_object"},
         temperature=temperature,
     )
@@ -61,12 +55,12 @@ def generate_sql(question: str, schema_prompt: str, temperature: float = 0.0) ->
 @observe()
 def plan_agent(question: str, schema_prompt: str) -> list:
     """规划 agent：拆解复杂问题，返回子问题列表。"""
-    resp = client.chat.completions.create(
-        model=config.DEEPSEEK_MODEL,
+    resp = router.chat(
         messages=[
             {"role": "system", "content": PLAN_PROMPT},
             {"role": "user", "content": f"表结构：\n{schema_prompt}\n\n问题：{question}"},
         ],
+        complexity="complex",
         response_format={"type": "json_object"},
     )
     data = _parse_json(resp.choices[0].message.content or "")
@@ -77,8 +71,7 @@ def plan_agent(question: str, schema_prompt: str) -> list:
 @observe()
 def review_agent(question: str, sql: str, schema_prompt: str) -> dict:
     """SQL 审查 agent：检查安全和正确性，返回 {ok, issues}。"""
-    resp = client.chat.completions.create(
-        model=config.DEEPSEEK_MODEL,
+    resp = router.chat(
         messages=[
             {"role": "system", "content": REVIEW_PROMPT},
             {
@@ -86,6 +79,7 @@ def review_agent(question: str, sql: str, schema_prompt: str) -> dict:
                 "content": f"表结构：\n{schema_prompt}\n\n问题：{question}\nSQL：{sql}",
             },
         ],
+        complexity="complex",
         response_format={"type": "json_object"},
     )
     data = _parse_json(resp.choices[0].message.content or "")
@@ -98,8 +92,7 @@ def review_agent(question: str, sql: str, schema_prompt: str) -> dict:
 @observe()
 def interpret_agent(question: str, sql: str, columns: list, rows: list) -> dict:
     """结果解读 agent：自然语言 + 图表类型，返回 {answer, chart_type}。"""
-    resp = client.chat.completions.create(
-        model=config.DEEPSEEK_MODEL,
+    resp = router.chat(
         messages=[
             {"role": "system", "content": INTERPRET_PROMPT},
             {
@@ -110,6 +103,7 @@ def interpret_agent(question: str, sql: str, columns: list, rows: list) -> dict:
                 ),
             },
         ],
+        complexity="simple",
         response_format={"type": "json_object"},
     )
     data = _parse_json(resp.choices[0].message.content or "")
@@ -125,12 +119,42 @@ def interpret_agent(question: str, sql: str, columns: list, rows: list) -> dict:
 @observe()
 def summarize_agent(history_text: str) -> str:
     """历史摘要 agent：把较早的对话历史压缩成摘要（上下文压缩）。"""
-    resp = client.chat.completions.create(
-        model=config.DEEPSEEK_MODEL,
+    resp = router.chat(
         messages=[
             {"role": "system", "content": SUMMARIZE_PROMPT},
             {"role": "user", "content": history_text},
         ],
+        complexity="simple",
         temperature=0.0,
     )
     return resp.choices[0].message.content or ""
+
+
+@observe()
+def hyde_agent(question: str) -> str:
+    """HyDE agent：生成假设的 schema 描述，弥合「口语问题」和「字段名」的语义鸿沟。"""
+    resp = router.chat(
+        messages=[
+            {"role": "system", "content": HYDE_PROMPT},
+            {"role": "user", "content": question},
+        ],
+        complexity="simple",
+        temperature=0.0,
+    )
+    return resp.choices[0].message.content or question  # 失败回退到原始问题
+
+
+@observe()
+def route_agent(question: str) -> str:
+    """查询路由 agent：判断问题是简单还是复杂，返回 "simple" / "complex"。"""
+    resp = router.chat(
+        messages=[
+            {"role": "system", "content": ROUTE_PROMPT},
+            {"role": "user", "content": question},
+        ],
+        complexity="simple",
+        response_format={"type": "json_object"},
+        temperature=0.0,
+    )
+    data = _parse_json(resp.choices[0].message.content or "")
+    return data.get("complexity", "complex")  # 默认走复杂流程，保证准确率

@@ -18,6 +18,14 @@ DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
 
+# ===== 多模型路由 + 热备（可选）=====
+# 简单任务（分类/摘要/解读）用便宜/快的模型，留空则同 DEEPSEEK_MODEL
+SIMPLE_MODEL = os.getenv("SIMPLE_MODEL", DEEPSEEK_MODEL)
+# 备用模型（热备：主力挂了自动切换，留空则无热备）
+BACKUP_API_KEY = os.getenv("BACKUP_API_KEY", "")
+BACKUP_BASE_URL = os.getenv("BACKUP_BASE_URL", "")
+BACKUP_MODEL = os.getenv("BACKUP_MODEL", "")
+
 # ===== Qdrant（向量库，云端）=====
 QDRANT_URL = os.getenv("QDRANT_URL", "")
 QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "")
