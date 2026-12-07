@@ -173,7 +173,7 @@ LLM 参考示例学习查询模式（WHERE 怎么写、JOIN 怎么连）
 | 死循环 | max_iterations + 重复调用检测 |
 | 查询超时 / 全表扫描 | 结果行数上限 |
 
-容错逻辑封装在 `resilience/` 包（重试 / 熔断 / 降级链），并有**故障注入测试**（`tests/test_resilience.py`）验证降级真实生效。
+容错逻辑封装在 `resilience/` 包（重试 / 熔断 / 降级链），检索降级用 `with_fallback` 声明「主方案 → 降级方案」的降级链（`linker.py`），并有**故障注入测试**（`tests/test_resilience.py`）验证降级真实生效。
 
 ## 记忆层（多轮对话 + 会话持久化 + 上下文压缩）
 

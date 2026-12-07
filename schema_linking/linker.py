@@ -1,19 +1,20 @@
-"""整合双路检索，返回候选 schema 供 SQL 生成。
+"""整合多路检索，返回候选 schema 供 SQL 生成。
 
-双路：
+检索路：
 1. 语义路（Qdrant + embedding）：问题 → 向量 → 召回最相关的表
 2. 结构路（Neo4j）：相关表之间用外键图找 JOIN 路径
 
-容错降级：
-- Qdrant / embedding 挂 → 降级为「按规则列全表（截断 top_k）」
-- Neo4j 挂 → 降级为「无 JOIN 提示，只靠语义检索」
-降级情况记录在返回的 degraded 字段里，绝不静默失败。
+降级策略（用 resilience 的 with_fallback 降级链，而非写死的 try/except）：
+- 语义路主方案（Qdrant 检索）失败 → 自动降级为「按规则列全表（截断 top_k）」
+- 结构路主方案（Neo4j 图）失败 → 自动降级为「无 JOIN 提示」
+降级情况记录在 degraded 字段里，绝不静默失败。
 """
+from resilience.fallback import with_fallback, FallbackError
 from schema_linking import embedding, qdrant_search, neo4j_graph
 
 
 def link_schema(question: str, schema: dict, top_k: int = 5, enable_graph: bool = True) -> dict:
-    """双路检索（带降级）。
+    """多路检索（带降级链）。
 
     enable_graph=False 时跳过 Neo4j 图检索（用于消融实验）。
     返回:
@@ -21,19 +22,29 @@ def link_schema(question: str, schema: dict, top_k: int = 5, enable_graph: bool 
     """
     degraded = []
 
-    # 语义路：Qdrant 召回相关表；挂了降级为全表截断
-    try:
+    # ===== 语义路：Qdrant 检索（主方案）→ 全表截断（降级方案）=====
+    def semantic():
         query_vec = embedding.embed_query(question)
         ranked = qdrant_search.search_tables(query_vec, top_k=top_k)
-        table_names = [name for name, _ in ranked]
-    except Exception as e:  # noqa: BLE001
-        degraded.append(f"语义检索降级（{type(e).__name__}）：按规则列全表")
-        table_names = list(schema.keys())[:top_k]
+        return [name for name, _ in ranked]
 
-    # 结构路：Neo4j 找 JOIN 路径；挂了降级为无 JOIN 提示
+    def all_tables():
+        return list(schema.keys())[:top_k]
+
+    try:
+        table_names, used = with_fallback(semantic, all_tables)
+    except FallbackError as e:  # 两个方案都失败（理论上不会，兜底）
+        table_names = []
+        degraded.append(f"语义检索失败：{e}")
+    else:
+        if used == "all_tables":
+            degraded.append("语义检索降级：按规则列全表")
+
+    # ===== 结构路：Neo4j 图（主方案）→ 无 JOIN 提示（降级方案）=====
     join_paths = []
     if enable_graph:
-        try:
+        def find_joins():
+            joins = []
             seen = set()
             for i in range(len(table_names)):
                 for j in range(i + 1, len(table_names)):
@@ -47,9 +58,15 @@ def link_schema(question: str, schema: dict, top_k: int = 5, enable_graph: bool 
                         ])
                         if key not in seen:
                             seen.add(key)
-                            join_paths.append(join)
-        except Exception as e:  # noqa: BLE001
-            degraded.append(f"图检索降级（{type(e).__name__}）：无 JOIN 提示")
+                            joins.append(join)
+            return joins
+
+        def no_joins():
+            return []
+
+        join_paths, used = with_fallback(find_joins, no_joins)
+        if used == "no_joins":
+            degraded.append("图检索降级：无 JOIN 提示")
 
     return {"tables": table_names, "join_paths": join_paths, "degraded": degraded}
 
