@@ -9,3 +9,4 @@ qdrant-client
 neo4j
 dashscope
 pytest
+mcp<2

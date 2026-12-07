@@ -9,7 +9,7 @@ import re
 from langfuse.decorators import observe
 
 import config
-from agent.prompts import SYSTEM_PROMPT, PLAN_PROMPT, REVIEW_PROMPT, INTERPRET_PROMPT
+from agent.prompts import SYSTEM_PROMPT, PLAN_PROMPT, REVIEW_PROMPT, INTERPRET_PROMPT, SUMMARIZE_PROMPT
 
 if config.LANGFUSE_PUBLIC_KEY:
     from langfuse.openai import OpenAI
@@ -120,3 +120,17 @@ def interpret_agent(question: str, sql: str, columns: list, rows: list) -> dict:
         "answer": answer,
         "chart_type": data.get("chart_type", "table"),
     }
+
+
+@observe()
+def summarize_agent(history_text: str) -> str:
+    """历史摘要 agent：把较早的对话历史压缩成摘要（上下文压缩）。"""
+    resp = client.chat.completions.create(
+        model=config.DEEPSEEK_MODEL,
+        messages=[
+            {"role": "system", "content": SUMMARIZE_PROMPT},
+            {"role": "user", "content": history_text},
+        ],
+        temperature=0.0,
+    )
+    return resp.choices[0].message.content or ""

@@ -1,0 +1,14 @@
+[
+  {"question": "北京有哪些客户？", "sql": "SELECT name FROM customers WHERE city = '北京'"},
+  {"question": "总共有多少个客户？", "sql": "SELECT COUNT(*) FROM customers"},
+  {"question": "数码类产品的平均价格", "sql": "SELECT AVG(unit_price) FROM products WHERE category = '数码'"},
+  {"question": "每个品类各有多少个产品？", "sql": "SELECT category, COUNT(*) FROM products GROUP BY category"},
+  {"question": "价格最高的产品是哪个？", "sql": "SELECT name, unit_price FROM products ORDER BY unit_price DESC LIMIT 1"},
+  {"question": "各品类的销售总额", "sql": "SELECT p.category, SUM(oi.quantity * p.unit_price) FROM order_items oi JOIN products p ON oi.product_id = p.product_id GROUP BY p.category"},
+  {"question": "每个客户下了多少个订单？", "sql": "SELECT c.name, COUNT(o.order_id) FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id GROUP BY c.name"},
+  {"question": "购买了数码产品的客户", "sql": "SELECT DISTINCT c.name FROM customers c JOIN orders o ON c.customer_id = o.customer_id JOIN order_items oi ON o.order_id = oi.order_id JOIN products p ON oi.product_id = p.product_id WHERE p.category = '数码'"},
+  {"question": "订单数量超过1个的客户", "sql": "SELECT c.name FROM customers c JOIN orders o ON c.customer_id = o.customer_id GROUP BY c.name HAVING COUNT(*) > 1"},
+  {"question": "没有下过订单的客户", "sql": "SELECT name FROM customers WHERE customer_id NOT IN (SELECT customer_id FROM orders)"},
+  {"question": "5月份的订单有多少？", "sql": "SELECT COUNT(*) FROM orders WHERE order_date >= '2024-05-01' AND order_date < '2024-06-01'"},
+  {"question": "销量最高的产品", "sql": "SELECT p.name, SUM(oi.quantity) FROM order_items oi JOIN products p ON oi.product_id = p.product_id GROUP BY p.name ORDER BY SUM(oi.quantity) DESC LIMIT 1"}
+]

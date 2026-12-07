@@ -12,12 +12,38 @@
 这是 Text-to-SQL 最核心的「生成 → 审查 → 执行 → 反思」闭环。
 """
 import config
-from agent.agents import generate_sql, plan_agent, review_agent, interpret_agent
-from schema_linking import linker
+from agent.agents import generate_sql, plan_agent, review_agent, interpret_agent, summarize_agent
+from schema_linking import linker, few_shot
 from schema_linking.schema import parse_schema
 from tools.execute_sql import execute_sql
 
 MAX_REFLECT = 3  # 单个子问题的最大重写次数（审查不通过 + 执行报错合计）
+MAX_HISTORY = 5  # 多轮对话上下文窗口：只保留最近 N 轮历史
+
+
+def _format_history(history: list, max_turns: int = MAX_HISTORY) -> str:
+    """上下文管理：最近 N 轮完整 + 更早的历史压缩成摘要。
+
+    「滑动窗口 + 摘要」混合策略（对比纯截断）：
+    - 纯截断：直接丢弃旧历史，简单但丢信息（第 6 轮就忘了第 1 轮在查什么）
+    - 摘要压缩：把旧历史用 LLM 压缩成摘要，保留"用户关心什么"的语义，
+      代价是多一次 LLM 调用（用 token 换信息保留）
+    """
+    if not history:
+        return ""
+    recent = history[-max_turns:]   # 最近 N 轮：保留完整（问题 + SQL），保证追问精确
+    old = history[:-max_turns]      # 更早的：压缩成摘要
+
+    lines = []
+    if old:
+        text = "\n".join(f"- {t['question']}（SQL: {t['sql']}）" for t in old)
+        summary = summarize_agent(text)
+        if summary:
+            lines.append(f"【历史摘要】{summary}")
+    lines.append("【最近对话】")
+    for turn in recent:
+        lines.append(f"- 问题：{turn['question']}；SQL：{turn['sql']}")
+    return "\n".join(lines)
 
 
 def _solve_sub_question(question: str, schema_prompt: str, db_path: str) -> dict:
@@ -51,8 +77,13 @@ def _solve_sub_question(question: str, schema_prompt: str, db_path: str) -> dict
     return {"question": question, "sql": "", "columns": [], "rows": [], "error": feedback}
 
 
-def run_agent(question: str, db_path: str | None = None) -> dict:
-    """同步版：编排整个 Text-to-SQL 流程，返回完整结果。"""
+def run_agent(question: str, db_path: str | None = None, history: list | None = None) -> dict:
+    """同步版：编排整个 Text-to-SQL 流程，支持多轮对话。
+
+    history: 之前的对话历史 [{question, sql, answer}]，追问时传入，
+    让 LLM 理解「按月份呢」是延续上一轮的查询。
+    """
+    history = list(history or [])
     db_path = db_path or config.DB_PATH
     schema = parse_schema(db_path, sample_values=True)
 
@@ -60,6 +91,16 @@ def run_agent(question: str, db_path: str | None = None) -> dict:
     schema_prompt = linker.format_schema_prompt(
         schema, linked["tables"], linked["join_paths"]
     )
+
+    # 上下文管理：把对话历史附加到 prompt，让规划/生成 agent 都能看到历史
+    ctx = _format_history(history)
+    if ctx:
+        schema_prompt += "\n\n" + ctx
+
+    # few-shot：检索相似 Q-SQL 示例，让 LLM 学习查询模式
+    few_shot_prompt = few_shot.format_examples(few_shot.search_examples(question))
+    if few_shot_prompt:
+        schema_prompt += "\n\n" + few_shot_prompt
 
     sub_questions = plan_agent(question, schema_prompt)
     solutions = [_solve_sub_question(sq, schema_prompt, db_path) for sq in sub_questions]
@@ -75,6 +116,13 @@ def run_agent(question: str, db_path: str | None = None) -> dict:
         question, primary["sql"], primary["columns"], primary["rows"]
     )
 
+    # 把本轮追加进历史，供下一轮追问使用
+    new_history = history + [{
+        "question": question,
+        "sql": primary["sql"],
+        "answer": interpretation["answer"],
+    }]
+
     return {
         "sql": primary["sql"],
         "columns": primary["columns"],
@@ -84,10 +132,11 @@ def run_agent(question: str, db_path: str | None = None) -> dict:
         "solutions": solutions,
         "answer": interpretation["answer"],
         "chart_type": interpretation["chart_type"],
+        "history": new_history,
     }
 
 
-def run_agent_stream(question: str, db_path: str | None = None):
+def run_agent_stream(question: str, db_path: str | None = None, history: list | None = None):
     """流式版：yield 关键事件，供 SSE 逐条推送。
 
     事件类型：
@@ -100,6 +149,7 @@ def run_agent_stream(question: str, db_path: str | None = None):
     - error       {"type","error"}                  整体失败
     - done        {"type","sql","tables"}           结束
     """
+    history = list(history or [])
     db_path = db_path or config.DB_PATH
     schema = parse_schema(db_path, sample_values=True)
 
@@ -107,6 +157,12 @@ def run_agent_stream(question: str, db_path: str | None = None):
     schema_prompt = linker.format_schema_prompt(
         schema, linked["tables"], linked["join_paths"]
     )
+    ctx = _format_history(history)
+    if ctx:
+        schema_prompt += "\n\n" + ctx
+    few_shot_prompt = few_shot.format_examples(few_shot.search_examples(question))
+    if few_shot_prompt:
+        schema_prompt += "\n\n" + few_shot_prompt
     yield {"type": "schema", "tables": linked["tables"], "degraded": linked["degraded"]}
 
     sub_questions = plan_agent(question, schema_prompt)
@@ -157,4 +213,14 @@ def run_agent_stream(question: str, db_path: str | None = None):
         "answer": interpretation["answer"],
         "chart_type": interpretation["chart_type"],
     }
-    yield {"type": "done", "sql": primary["sql"], "tables": linked["tables"]}
+    new_history = history + [{
+        "question": question,
+        "sql": primary["sql"],
+        "answer": interpretation["answer"],
+    }]
+    yield {
+        "type": "done",
+        "sql": primary["sql"],
+        "tables": linked["tables"],
+        "history": new_history,
+    }

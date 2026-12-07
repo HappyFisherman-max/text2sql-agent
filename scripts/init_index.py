@@ -14,8 +14,9 @@ from qdrant_client.models import PointStruct  # noqa: E402
 
 
 def main() -> None:
-    schema = parse_schema(config.DB_PATH)
-    print(f"解析到 {len(schema)} 张表")
+    db_path = sys.argv[1] if len(sys.argv) > 1 else config.DB_PATH
+    schema = parse_schema(db_path)
+    print(f"解析 {db_path} 到 {len(schema)} 张表")
 
     # 1. 生成字段向量，灌 Qdrant
     texts = []

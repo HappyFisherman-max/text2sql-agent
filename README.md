@@ -2,7 +2,7 @@
 
 > 用自然语言直接查数据库，返回图表和结论——解决数据"最后一公里"问题。
 
-一个**工业级目标**的 Text-to-SQL Agent：业务人员不会写 SQL 也能拿到数据。它用**三路 RAG**（Qdrant 语义检索 + Neo4j 图检索 + Value Linking 值检索）定位相关表和值、用**多 Agent 协作**（规划 / 生成 / 审查 / 解读）生成可靠 SQL、用**报错反思闭环**保证正确性、用 **Execution Accuracy** 做确定性评测（自建评测集 100%）。
+一个**工业级目标**的 Text-to-SQL Agent：业务人员不会写 SQL 也能拿到数据。它用**四路 RAG**（Qdrant 语义检索 + Neo4j 图检索 + Value Linking 值检索 + Few-shot 示例检索）定位相关表、值和范例、用**多 Agent 协作**（规划 / 生成 / 审查 / 解读）生成可靠 SQL、用**报错反思闭环**保证正确性，支持**多轮对话 + 上下文压缩**，工具通过 **MCP** 标准协议暴露，用 **Execution Accuracy** 做确定性评测（自建评测集 100%）。
 
 ## 一、解决的问题
 
@@ -72,20 +72,24 @@ LLM Agent 第一次同时解决了「理解 + 灵活性 + 可靠性」：
 |---|---|---|
 | LLM | DeepSeek（OpenAI 兼容接口） | 语义理解 + SQL 生成 + 解读 |
 | Agent 编排 | 手写 loop（ReAct + 反思） | 不依赖框架，能讲清每一行逻辑 |
-| 多 Agent | 规划 / SQL 生成 / SQL 审查 / 结果解读 | 角色分工，各司其职 |
+| 多 Agent | 规划 / SQL 生成 / SQL 审查 / 结果解读 / 历史摘要 | 角色分工，各司其职 |
 | RAG · 语义路 | Qdrant + 阿里 text-embedding-v3 | 字段级向量召回相关表（Schema Linking） |
 | RAG · 结构路 | Neo4j（图数据库） | 外键关系图，BFS 找 JOIN 路径（GraphRAG） |
 | RAG · 值路 | SQL distinct 采样 | 注入字段真实值（Value Linking，防值幻觉） |
+| RAG · 示例路 | Few-shot 示例检索（Qdrant） | 召回相似 Q-SQL 示例，让 LLM 学查询模式 |
 | 结构化输出 | JSON Schema + 兜底解析 | 强制 LLM 输出合法 JSON |
 | 业务存储 | SQLite | 可执行 SQL 查询 |
 | 后端 | FastAPI + SSE | 流式返回 |
 | 前端 | React 18 + Vite + ECharts | BI 仪表盘 |
 | 可观测 | Langfuse | Trace / Generation 全链路追踪 |
-| 评测 | Spider 基准 | 执行准确率 + 精确匹配 |
+| 记忆层 | 多轮对话 + 会话持久化(SQLite) + 上下文压缩 | 追问理解 + 跨请求记忆 + 滑动窗口摘要 |
+| MCP | Model Context Protocol | 工具标准化，任何 MCP client 可接入 |
+| 评测 | Execution Accuracy + 消融实验 | 执行准确率 + 量化三路 RAG 贡献 |
+| 测试 | pytest + 故障注入 | 单元测试 + 验证容错降级 |
 | 容错 | 重试 / 熔断 / 降级 / 死循环防护 | 每层都有 fallback |
 | 部署 | Docker（Neo4j）+ conda | 环境可复现 |
 
-## RAG 设计（三路检索）
+## RAG 设计（四路检索）
 
 这个项目的 RAG 检索的不是文档，而是**数据库的元数据和值**——面向结构化数据的 RAG，是 Text-to-SQL 最自然、也最难的一种 RAG 形态。三路各司其职：
 
@@ -131,6 +135,18 @@ LLM 只看 schema 看不到实际数据值，会"值幻觉"（把 `category='数
 
 LLM 看到真实值，就不会再猜错。
 
+### 4. 示例路：Few-shot（Q-SQL 示例检索）
+
+复杂查询（多表 JOIN、HAVING、子查询）的模式，光靠 prompt 规则难以覆盖。做法：
+
+```
+把「问题 → SQL」的问答对（覆盖单表/JOIN/聚合/GROUP BY/HAVING/子查询）向量化存 Qdrant
+用户问题 → 检索最相似的 top-k 示例 → 注入 prompt 作为 few-shot
+LLM 参考示例学习查询模式（WHERE 怎么写、JOIN 怎么连）
+```
+
+这是提升复杂查询准确率最有效的手段之一，也是纯"字段向量检索"补不上的短板。
+
 ## 五、容错设计
 
 工业级 agent 的核心——每一步都可能失败，都有 fallback，绝不静默失败或瞎编：
@@ -147,6 +163,28 @@ LLM 看到真实值，就不会再猜错。
 | 查询超时 / 全表扫描 | 结果行数上限 |
 
 容错逻辑封装在 `resilience/` 包（重试 / 熔断 / 降级链），并有**故障注入测试**（`tests/test_resilience.py`）验证降级真实生效。
+
+## 记忆层（多轮对话 + 会话持久化 + 上下文压缩）
+
+| 能力 | 实现 | 解决什么 |
+|---|---|---|
+| 多轮对话 | history 传递（question + SQL） | 追问"按月份呢"能理解是延续上一轮 |
+| 会话持久化 | SQLite 存 conversation_id → history | 跨请求、跨重启保留对话 |
+| 上下文压缩 | 滑动窗口 + 摘要（最近 5 轮完整，更早的 LLM 摘要） | 长会话不丢上下文、不爆 token |
+
+关键设计：**「滑动窗口 + 摘要」混合策略**——最近 5 轮保留完整（保证追问精确），更早的历史用 LLM 压缩成摘要（保留"用户关心什么"的语义），兼顾成本和信息。
+
+## MCP（工具标准化）
+
+把 Text-to-SQL 的能力封装成标准 **MCP（Model Context Protocol）** server，任何支持 MCP 的 client（Claude Desktop、Cursor 等）都能接入：
+
+| MCP 工具 | 作用 |
+|---|---|
+| `execute_sql` | 执行只读 SQL |
+| `get_table_schema` / `list_tables` | 查表结构 |
+| `query` | 自然语言查询（走完整 agent 流程） |
+
+MCP 类比"工具的 USB 接口"——工具封装一次，所有 LLM 应用复用，体现了 agent 工具层的标准化。
 
 ## 六、评测
 
@@ -226,24 +264,28 @@ text-to-SQL-agent/
 │  ├─ agents.py        #   角色化 Agent（规划/生成/审查/解读）
 │  ├─ prompts.py       #   各角色的 system prompt
 │  └─ cli.py           #   命令行测试入口
-├─ schema_linking/     # 三路 RAG（Qdrant 语义 + Neo4j 结构 + distinct 值）
+├─ schema_linking/     # 四路 RAG（语义 + 图 + 值 + few-shot 示例）
 ├─ tools/              # execute_sql（安全拦截）+ get_schema
 ├─ resilience/         # 容错：重试 / 熔断 / 降级链
 ├─ eval/               # Spider 评测 + 执行准确率 + 精确匹配
 ├─ app/                # FastAPI 后端（/chat + /chat/stream SSE）
+├─ memory/             # 会话持久化存储（SQLite）
 ├─ frontend/           # React + ECharts 前端
 ├─ scripts/            # 下载数据 / 建库 / 初始化索引 / 连通性检查
 ├─ data/               # SQLite 数据库 + Spider（不入库，用脚本重建）
 ├─ tests/              # pytest 单测 + 故障注入
 ├─ docker-compose.yml  # Neo4j
+├─ mcp_server.py       # MCP Server（工具标准化）
 ├─ config.py           # 集中配置（.env）
 └─ requirements.txt
 ```
 
 ## 设计决策（面试可讲）
 
-1. **三路 RAG**：语义（Qdrant）找相关表 + 结构（Neo4j）找 JOIN 路径 + 值（distinct 采样）防值幻觉，比只靠语义相似度猜表更可靠。
+1. **四路 RAG**：语义（Qdrant）找相关表 + 结构（Neo4j）找 JOIN 路径 + 值（distinct 采样）防值幻觉 + 示例（few-shot）学查询模式，比只靠语义相似度猜表更可靠。
 2. **手写 loop 而非框架**：能讲清「生成 → 审查 → 执行 → 反思」的每一行，不黑盒。
 3. **反思是硬闭环**：SQL 报错是数据库给的硬信号，不是 LLM 拍脑袋。
 4. **评测是确定性的**：Execution Accuracy 精确比对结果，直接回答"怎么保证质量"。
 5. **容错贯穿始终**：每个外部依赖（Qdrant/Neo4j/LLM）都有降级路径。
+6. **上下文压缩**：滑动窗口 + 摘要混合策略，长会话不丢上下文、不爆 token。
+7. **MCP 标准化**：工具封装成标准协议，任何 MCP client 可接入，不是"自己写死工具调用"。

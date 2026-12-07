@@ -12,9 +12,10 @@
 from schema_linking import embedding, qdrant_search, neo4j_graph
 
 
-def link_schema(question: str, schema: dict, top_k: int = 5) -> dict:
+def link_schema(question: str, schema: dict, top_k: int = 5, enable_graph: bool = True) -> dict:
     """双路检索（带降级）。
 
+    enable_graph=False 时跳过 Neo4j 图检索（用于消融实验）。
     返回:
         {"tables": [str, ...], "join_paths": [...], "degraded": [str, ...]}
     """
@@ -31,23 +32,24 @@ def link_schema(question: str, schema: dict, top_k: int = 5) -> dict:
 
     # 结构路：Neo4j 找 JOIN 路径；挂了降级为无 JOIN 提示
     join_paths = []
-    try:
-        seen = set()
-        for i in range(len(table_names)):
-            for j in range(i + 1, len(table_names)):
-                path = neo4j_graph.find_join_path(table_names[i], table_names[j])
-                if not path:
-                    continue
-                for join in path:
-                    key = frozenset([
-                        (join["from_table"], join["from_col"]),
-                        (join["to_table"], join["to_col"]),
-                    ])
-                    if key not in seen:
-                        seen.add(key)
-                        join_paths.append(join)
-    except Exception as e:  # noqa: BLE001
-        degraded.append(f"图检索降级（{type(e).__name__}）：无 JOIN 提示")
+    if enable_graph:
+        try:
+            seen = set()
+            for i in range(len(table_names)):
+                for j in range(i + 1, len(table_names)):
+                    path = neo4j_graph.find_join_path(table_names[i], table_names[j])
+                    if not path:
+                        continue
+                    for join in path:
+                        key = frozenset([
+                            (join["from_table"], join["from_col"]),
+                            (join["to_table"], join["to_col"]),
+                        ])
+                        if key not in seen:
+                            seen.add(key)
+                            join_paths.append(join)
+        except Exception as e:  # noqa: BLE001
+            degraded.append(f"图检索降级（{type(e).__name__}）：无 JOIN 提示")
 
     return {"tables": table_names, "join_paths": join_paths, "degraded": degraded}
 
